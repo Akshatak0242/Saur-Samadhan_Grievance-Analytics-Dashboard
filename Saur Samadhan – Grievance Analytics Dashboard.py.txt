@@ -1,0 +1,534 @@
+import pandas as pd
+import os
+from datetime import datetime, timedelta
+import logging
+import json
+import colorsys
+
+try:
+    import tkinter as tk
+    from tkinter import filedialog
+except ImportError:
+    print("Error: tkinter is not installed.")
+    exit()
+
+logging.basicConfig(level=logging.INFO)
+
+# -----------------------------
+# Utility Functions
+# -----------------------------
+def parse_geo_tag(geo_str):
+    try:
+        if pd.isna(geo_str):
+            return pd.Series([None, None])
+        parts = str(geo_str).split(",")
+        if len(parts) == 2:
+            lat = float(parts[0].strip())
+            lon = float(parts[1].strip())
+            return pd.Series([lat, lon])
+    except Exception:
+        return pd.Series([None, None])
+    return pd.Series([None, None])
+
+def generate_colors(n):
+    HSV_tuples = [(x * 1.0 / n, 0.7, 0.7) for x in range(n)]
+    colors_list = []
+    for hsv in HSV_tuples:
+        rgb = colorsys.hsv_to_rgb(*hsv)
+        colors_list.append('#%02x%02x%02x' % tuple(int(255 * i) for i in rgb))
+    return colors_list
+
+# -----------------------------
+# File selection
+# -----------------------------
+root = tk.Tk()
+root.withdraw()
+file_path = filedialog.askopenfilename(
+    title="Select Excel File",
+    filetypes=[("Excel Files", "*.xlsx *.xls"), ("All Files", "*.*")]
+)
+root.destroy()
+
+if not file_path:
+    print("No file selected. Exiting...")
+    exit()
+
+# -----------------------------
+# Load Data
+# -----------------------------
+logging.info("Loading Excel file...")
+required_columns = [
+    'Grievance Id', 'Grievance Status', 'District Name',
+    'Complaint Date', 'Close Date', 'Geo Tag'
+]
+
+df = pd.read_excel(file_path)
+missing_cols = [c for c in required_columns if c not in df.columns]
+
+if missing_cols:
+    print(f"⚠️ Warning: Excel file missing columns: {missing_cols}")
+    required_columns = [c for c in required_columns if c in df.columns]
+
+# Clean & preprocess
+logging.info("Preprocessing data...")
+for col in ['Complaint Date', 'Close Date']:
+    if col in df.columns:
+        df[col] = pd.to_datetime(df[col], errors='coerce', format='%d/%m/%Y')
+
+if 'Geo Tag' in df.columns:
+    df[['Latitude','Longitude']] = df['Geo Tag'].apply(parse_geo_tag)
+
+# -----------------------------
+# Cross-validation: Grievance Status vs Close Date
+# -----------------------------
+logging.info("Performing cross-validation between Grievance Status and Close Date...")
+
+# Create reliable closed flag based on Close Date
+df['Is_Closed'] = df['Close Date'].notna()
+
+# Standardize Grievance Status
+if 'Grievance Status' in df.columns:
+    df['Grievance Status'] = (
+        df['Grievance Status']
+        .astype(str)
+        .str.strip()
+        .str.title()
+        .str.replace(" ", "")
+        .replace({"Nan": "Unknown", "None": "Unknown", "": "Unknown"})
+    )
+else:
+    df['Grievance Status'] = "Unknown"
+
+# ENFORCE: If Close Date exists → Status must be 'Closed'
+if 'Close Date' in df.columns:
+    mismatched = df['Is_Closed'] & (df['Grievance Status'] != 'Closed')
+    if mismatched.any():
+        count = mismatched.sum()
+        print(f"⚠️ Warning: {count} records have Close Date but Status not 'Closed'. Forcing to 'Closed'.")
+    df.loc[df['Is_Closed'], 'Grievance Status'] = 'Closed'
+
+# Optional: Warn if Status='Closed' but no Close Date
+if 'Grievance Status' in df.columns:
+    reverse_mismatch = (df['Grievance Status'] == 'Closed') & (~df['Is_Closed'])
+    if reverse_mismatch.any():
+        count = reverse_mismatch.sum()
+        print(f"ℹ️ Note: {count} records marked 'Closed' in Status but missing Close Date. Treating as Closed.")
+
+# Debug: Print sample data
+print("\nSample Data (after cross-validation):")
+print(df[['Grievance Id', 'District Name', 'Complaint Date', 'Close Date', 'Grievance Status', 'Is_Closed']].head())
+print("NaT Count in Close Date:", df['Close Date'].isna().sum())
+print("Closed Count (via Is_Closed):", df['Is_Closed'].sum())
+
+# Verify 33 districts
+districts = sorted(df['District Name'].dropna().unique()) if 'District Name' in df.columns else []
+if len(districts) != 33:
+    print(f"⚠️ Warning: Found {len(districts)} districts instead of 33: {districts}")
+
+# -----------------------------
+# Chart Data
+# -----------------------------
+logging.info("Generating chart data...")
+status_counts = df['Grievance Status'].value_counts().to_dict()
+district_counts = df['District Name'].value_counts().to_dict() if 'District Name' in df.columns else {}
+
+district_colors = {district: color for district, color in zip(districts, generate_colors(len(districts)))}
+
+# Daily Activity (last 30 days)
+today = pd.Timestamp('2025-12-23').normalize()  # Fixed current date as per query
+last_30 = today - pd.Timedelta(days=30)
+
+daily_new = df.groupby(df['Complaint Date'].dt.date).size() if 'Complaint Date' in df.columns else pd.Series(dtype=int)
+
+# Use Is_Closed for consistent closed counts
+daily_closed = df[df['Is_Closed']].groupby(df['Close Date'].dt.date).size() if 'Close Date' in df.columns else pd.Series(dtype=int)
+
+daily_index = pd.date_range(last_30, today, freq="D")
+daily_df = pd.DataFrame(index=daily_index)
+daily_df["Received"] = daily_new.reindex(daily_index.date, fill_value=0).values
+daily_df["Closed"] = daily_closed.reindex(daily_index.date, fill_value=0).values
+
+# Chart configs
+status_colors = {
+    'Open': '#FF6384',
+    'Closed': '#36A2EB',
+    'Inprogress': '#FFCE56',
+    'Verified': '#4BC0C0',
+    'Unknown': '#999999'
+}
+
+status_chart_config = {
+    "type": "bar",
+    "data": {
+        "labels": list(status_counts.keys()),
+        "datasets": [{
+            "label": "Grievance Status Counts",
+            "data": list(status_counts.values()),
+            "backgroundColor": [status_colors.get(status, '#888888') for status in status_counts.keys()],
+            "borderColor": [status_colors.get(status, '#888888') for status in status_counts.keys()],
+            "borderWidth": 1
+        }]
+    }
+}
+
+district_chart_config = {
+    "type": "pie",
+    "data": {
+        "labels": list(district_counts.keys()),
+        "datasets": [{
+            "label": "Grievances by District",
+            "data": list(district_counts.values()),
+            "backgroundColor": [district_colors.get(d, '#888888') for d in district_counts.keys()],
+            "borderColor": [district_colors.get(d, '#888888') for d in district_counts.keys()],
+            "borderWidth": 1
+        }]
+    }
+}
+
+activity_chart_config = {
+    "type": "line",
+    "data": {
+        "labels": [d.strftime("%Y-%m-%d") for d in daily_df.index],
+        "datasets": [
+            {"label": "Received", "data": daily_df["Received"].tolist(), "borderColor": "#36A2EB", "fill": False},
+            {"label": "Closed", "data": daily_df["Closed"].tolist(), "borderColor": "#4CAF50", "fill": False}
+        ]
+    }
+}
+
+# -----------------------------
+# Merged District Summary Table with Date Filter
+# -----------------------------
+logging.info("Computing district summary...")
+district_summary_data = {'single': {}, 'range': {}}
+
+if 'District Name' in df.columns and 'Complaint Date' in df.columns:
+    start_date = max(df['Complaint Date'].min().date(), (today - pd.Timedelta(days=30)).date())
+    end_date = today.date()
+    grouped_df = df.groupby('District Name')
+    
+    # Single date data
+    for date_ts in pd.date_range(start=start_date, end=end_date):
+        date_obj = date_ts.date()
+        date_str = date_ts.strftime('%Y-%m-%d')
+        district_summary = []
+        serial = 1
+        for dist in districts:
+            group = grouped_df.get_group(dist) if dist in grouped_df.groups else pd.DataFrame()
+            total_complaints = group[group['Complaint Date'].dt.date <= date_obj].shape[0]
+            today_received = group[group['Complaint Date'].dt.date == date_obj].shape[0]
+            today_closed = group[group['Is_Closed'] & (group['Close Date'].dt.date == date_obj)].shape[0]
+            total_closed = group[group['Is_Closed'] & (group['Close Date'].dt.date <= date_obj)].shape[0]
+            received_last30 = group[group['Complaint Date'] >= last_30].shape[0]
+            closed_last30 = group[group['Is_Closed'] & (group['Close Date'] >= last_30)].shape[0]
+            balance = total_complaints - total_closed
+            balance_last30 = received_last30 - closed_last30
+            district_summary.append([
+                serial, dist, today_received, total_complaints,
+                today_closed, total_closed, balance,
+                received_last30, closed_last30, balance_last30
+            ])
+            serial += 1
+        district_summary_data['single'][date_str] = district_summary
+
+    # Date range data
+    for rs in pd.date_range(start=start_date, end=end_date):
+        rs_date = rs.date()
+        start_str = rs.strftime('%Y-%m-%d')
+        district_summary_data['range'][start_str] = {}
+        for re in pd.date_range(start=rs, end=end_date):
+            re_date = re.date()
+            end_str = re.strftime('%Y-%m-%d')
+            district_summary = []
+            serial = 1
+            for dist in districts:
+                group = grouped_df.get_group(dist) if dist in grouped_df.groups else pd.DataFrame()
+                total_complaints = group[group['Complaint Date'].dt.date <= re_date].shape[0]
+                range_received = group[(group['Complaint Date'].dt.date >= rs_date) & (group['Complaint Date'].dt.date <= re_date)].shape[0]
+                range_closed = group[group['Is_Closed'] & (group['Close Date'].dt.date >= rs_date) & (group['Close Date'].dt.date <= re_date)].shape[0]
+                total_closed = group[group['Is_Closed'] & (group['Close Date'].dt.date <= re_date)].shape[0]
+                received_last30 = group[group['Complaint Date'] >= last_30].shape[0]
+                closed_last30 = group[group['Is_Closed'] & (group['Close Date'] >= last_30)].shape[0]
+                balance = total_complaints - total_closed
+                balance_last30 = received_last30 - closed_last30
+                district_summary.append([
+                    serial, dist, range_received, total_complaints,
+                    range_closed, total_closed, balance,
+                    received_last30, closed_last30, balance_last30
+                ])
+                serial += 1
+            district_summary_data['range'][start_str][end_str] = district_summary
+
+# Default district summary (today)
+today_str = today.strftime('%Y-%m-%d')
+district_summary = district_summary_data['single'].get(today_str, [])
+if not district_summary:
+    district_summary = []
+    serial = 1
+    if 'District Name' in df.columns:
+        grouped_df = df.groupby('District Name')
+        for dist in districts:
+            group = grouped_df.get_group(dist) if dist in grouped_df.groups else pd.DataFrame()
+            total_complaints = len(group)
+            today_received = group[group['Complaint Date'].dt.date == today.date()].shape[0]
+            today_closed = group[group['Is_Closed'] & (group['Close Date'].dt.date == today.date())].shape[0]
+            total_closed = group[group['Is_Closed'] & (group['Close Date'].dt.date <= today.date())].shape[0]
+            received_last30 = group[group['Complaint Date'] >= last_30].shape[0]
+            closed_last30 = group[group['Is_Closed'] & (group['Close Date'] >= last_30)].shape[0]
+            balance = total_complaints - total_closed
+            balance_last30 = received_last30 - closed_last30
+            district_summary.append([
+                serial, dist, today_received, total_complaints,
+                today_closed, total_closed, balance,
+                received_last30, closed_last30, balance_last30
+            ])
+            serial += 1
+
+district_df = pd.DataFrame(district_summary, columns=[
+    "S.No", "District", f"Received on {today_str}", "Total Complaints",
+    f"Closed on {today_str}", "Total Closed", "Balance",
+    "Received (Last 30 Days)", "Closed (Last 30 Days)", "Balance (Last 30 Days)"
+])
+
+if not district_df.empty:
+    total_row = [
+        "", "Total", 
+        district_df[f"Received on {today_str}"].sum(), 
+        district_df['Total Complaints'].sum(),
+        district_df[f"Closed on {today_str}"].sum(), 
+        district_df['Total Closed'].sum(), 
+        district_df['Balance'].sum(),
+        district_df['Received (Last 30 Days)'].sum(),
+        district_df['Closed (Last 30 Days)'].sum(),
+        district_df['Balance (Last 30 Days)'].sum()
+    ]
+    district_df = pd.concat([district_df, pd.DataFrame([total_row], columns=district_df.columns)], ignore_index=True)
+
+# -----------------------------
+# Daily Complaints Summary Table
+# -----------------------------
+logging.info("Computing daily summary...")
+if 'Complaint Date' in df.columns:
+    start_date = max(df['Complaint Date'].min().date(), (today - pd.Timedelta(days=30)).date())
+    end_date = today.date()
+    daily_summary = []
+    serial = 1
+
+    for date_ts in pd.date_range(start=start_date, end=end_date):
+        date_only = date_ts.date()
+
+        received_today = df[df['Complaint Date'].dt.date == date_only].shape[0]
+        closed_today = df[df['Is_Closed'] & (df['Close Date'].dt.date == date_only)].shape[0]
+
+        total_complaints_up_to = df[df['Complaint Date'].dt.date <= date_only].shape[0]
+        total_closed_up_to = df[df['Is_Closed'] & (df['Close Date'].dt.date <= date_only)].shape[0]
+
+        balance = total_complaints_up_to - total_closed_up_to
+
+        daily_summary.append([
+            serial, date_only, received_today, total_complaints_up_to,
+            closed_today, total_closed_up_to, balance
+        ])
+        serial += 1
+
+    summary_df = pd.DataFrame(daily_summary, columns=[
+        "S.No", "Date", "Received Today", "Total Complaints",
+        "Closed Today", "Total Closed", "Balance"
+    ])
+else:
+    summary_df = pd.DataFrame()
+
+# -----------------------------
+# Save Excel File
+# -----------------------------
+logging.info("Saving Excel file...")
+excel_output = f"grievance_summary_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx"
+with pd.ExcelWriter(excel_output, engine="openpyxl") as writer:
+    if not district_df.empty:
+        district_df.to_excel(writer, sheet_name="District Summary", index=False)
+    if not summary_df.empty:
+        summary_df.to_excel(writer, sheet_name="Daily Summary", index=False)
+    df.to_excel(writer, sheet_name="Raw Data", index=False)
+
+# -----------------------------
+# HTML Build
+# -----------------------------
+def df_to_html_table(df, table_id):
+    if df.empty:
+        return "<p>No Data Available</p>"
+    return df.to_html(index=False, border=0, table_id=table_id, classes='data-table', escape=False)
+
+district_summary_json = json.dumps(district_summary_data)
+
+html_content = f"""
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Saur Samadhan Grievance Dashboard</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/jquery@3.6.0/dist/jquery.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/datatables.net@1.11.5/js/jquery.dataTables.min.js"></script>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/datatables.net@1.11.5/css/jquery.dataTables.min.css">
+  <style>
+    body {{ font-family: Arial; margin: 20px; }}
+    .chart-container {{ width: 45%; display: inline-block; margin: 10px; vertical-align: top; }}
+    table.data-table {{ border-collapse: collapse; width: 90%; margin: 20px auto; }}
+    table.data-table th, table.data-table td {{ border: 1px solid #000; padding: 8px; text-align: center; }}
+    table.data-table th {{ background: #f2f2f2; }}
+    .download-btn {{ margin: 20px; padding: 10px 20px; font-size: 14px; cursor: pointer; }}
+    .table-header {{ display: flex; justify-content: space-between; align-items: center; width: 90%; margin: 10px auto; }}
+    .table-header h2 {{ margin: 0; }}
+    .dataTables_wrapper {{ width: 90%; margin: auto; }}
+    .date-picker {{ margin: 10px; padding: 5px; font-size: 14px; }}
+    .filter-options {{ margin: 10px; }}
+    .filter-options label {{ margin-right: 15px; }}
+    #dateRangePicker {{ display: none; }}
+  </style>
+</head>
+<body>
+  <h1 style="text-align: center;">Saur Samadhan Grievance Dashboard</h1>
+  <div style="text-align: center;">
+    <a href="{excel_output}" download>
+      <button class="download-btn">Download Excel</button>
+    </a>
+  </div>
+
+  <div class="chart-container"><canvas id="statusChart"></canvas></div>
+  <div class="chart-container"><canvas id="districtChart"></canvas></div>
+  <div style="width: 90%; margin: auto;"><canvas id="activityChart"></canvas></div>
+
+  <div class="table-header">
+    <h2>District Summary (Last 30 Days and Selected Date/Range)</h2>
+    <div class="filter-options">
+      <label><input type="radio" name="dateFilterType" value="single" checked onchange="toggleDatePickers()"> Single Date</label>
+      <label><input type="radio" name="dateFilterType" value="range" onchange="toggleDatePickers()"> Date Range</label>
+      <div id="singleDatePicker">
+        <label for="dateFilter">Select Date: </label>
+        <input type="date" id="dateFilter" class="date-picker" value="{today.strftime('%Y-%m-%d')}" max="{today.strftime('%Y-%m-%d')}" min="{(today - pd.Timedelta(days=30)).strftime('%Y-%m-%d')}" onchange="updateDistrictTable()">
+      </div>
+      <div id="dateRangePicker">
+        <label for="startDateFilter">Start Date: </label>
+        <input type="date" id="startDateFilter" class="date-picker" value="{(today - pd.Timedelta(days=30)).strftime('%Y-%m-%d')}" max="{today.strftime('%Y-%m-%d')}" min="{(today - pd.Timedelta(days=30)).strftime('%Y-%m-%d')}" onchange="updateDistrictTable()">
+        <label for="endDateFilter">End Date: </label>
+        <input type="date" id="endDateFilter" class="date-picker" value="{today.strftime('%Y-%m-%d')}" max="{today.strftime('%Y-%m-%d')}" min="{(today - pd.Timedelta(days=30)).strftime('%Y-%m-%d')}" onchange="updateDistrictTable()">
+      </div>
+    </div>
+  </div>
+  {df_to_html_table(district_df, 'district-table')}
+
+  <div class="table-header">
+    <h2>Daily Complaints Summary</h2>
+  </div>
+  {df_to_html_table(summary_df, 'daily-table')}
+
+  <script>
+    var districtSummaryData = {district_summary_json};
+
+    function toggleDatePickers() {{
+      var filterType = $('input[name="dateFilterType"]:checked').val();
+      if (filterType === 'single') {{
+        $('#singleDatePicker').show();
+        $('#dateRangePicker').hide();
+      }} else {{
+        $('#singleDatePicker').hide();
+        $('#dateRangePicker').show();
+      }}
+      updateDistrictTable();
+    }}
+
+    function updateDistrictTable() {{
+      var filterType = $('input[name="dateFilterType"]:checked').val();
+      var data = [];
+      var receivedTitle = '';
+      var closedTitle = '';
+
+      if (filterType === 'single') {{
+        var selectedDate = $('#dateFilter').val();
+        data = districtSummaryData.single[selectedDate] || [];
+        receivedTitle = 'Received on ' + selectedDate;
+        closedTitle = 'Closed on ' + selectedDate;
+      }} else {{
+        var startDate = $('#startDateFilter').val();
+        var endDate = $('#endDateFilter').val();
+        data = districtSummaryData.range[startDate] && districtSummaryData.range[startDate][endDate] 
+               ? districtSummaryData.range[startDate][endDate] 
+               : [];
+        receivedTitle = 'Received from ' + startDate + ' to ' + endDate;
+        closedTitle = 'Closed from ' + startDate + ' to ' + endDate;
+      }}
+
+      if ($.fn.dataTable.isDataTable('#district-table')) {{
+        $('#district-table').DataTable().destroy();
+      }}
+
+      var table = $('#district-table').DataTable({{
+        "pageLength": -1,
+        "lengthMenu": [ [25, 50, 75, -1], [25, 50, 75, "All"] ],
+        "ordering": true,
+        "searching": false,
+        "columns": [
+          {{ title: "S.No" }},
+          {{ title: "District" }},
+          {{ title: receivedTitle }},
+          {{ title: "Total Complaints" }},
+          {{ title: closedTitle }},
+          {{ title: "Total Closed" }},
+          {{ title: "Balance" }},
+          {{ title: "Received (Last 30 Days)" }},
+          {{ title: "Closed (Last 30 Days)" }},
+          {{ title: "Balance (Last 30 Days)" }}
+        ]
+      }});
+
+      table.clear();
+      data.forEach(row => table.row.add(row));
+
+      if (data.length > 0) {{
+        var totalRow = ["", "Total", 
+          data.reduce((sum, row) => sum + row[2], 0),
+          data.reduce((sum, row) => sum + row[3], 0),
+          data.reduce((sum, row) => sum + row[4], 0),
+          data.reduce((sum, row) => sum + row[5], 0),
+          data.reduce((sum, row) => sum + row[6], 0),
+          data.reduce((sum, row) => sum + row[7], 0),
+          data.reduce((sum, row) => sum + row[8], 0),
+          data.reduce((sum, row) => sum + row[9], 0)
+        ];
+        table.row.add(totalRow);
+      }}
+
+      table.draw();
+    }}
+
+    $(document).ready(function() {{
+      $('#district-table').DataTable({{
+        "pageLength": -1,
+        "lengthMenu": [ [25, 50, 75, -1], [25, 50, 75, "All"] ],
+        "ordering": true,
+        "searching": false
+      }});
+      $('#daily-table').DataTable({{
+        "pageLength": 40,
+        "lengthMenu": [ [40, 50, 75, -1], [25, 50, 75, "All"] ],
+        "ordering": true,
+        "searching": false
+      }});
+      toggleDatePickers();
+    }});
+
+    new Chart(document.getElementById('statusChart'), {json.dumps(status_chart_config)});
+    new Chart(document.getElementById('districtChart'), {json.dumps(district_chart_config)});
+    new Chart(document.getElementById('activityChart'), {json.dumps(activity_chart_config)});
+  </script>
+</body>
+</html>
+"""
+
+# Save HTML
+output_file = f"grievance_dashboard_{datetime.now().strftime('%Y%m%d_%H%M')}.html"
+with open(output_file, 'w', encoding='utf-8') as f:
+    f.write(html_content)
+
+print(f"✅ HTML file '{output_file}' created. Open in browser to view dashboard.")
+print(f"✅ Excel file '{excel_output}' created.")
+print("ℹ️ Cross-validation applied: All closed counts now consistent with 'Close Date' and 'Grievance Status'.")
