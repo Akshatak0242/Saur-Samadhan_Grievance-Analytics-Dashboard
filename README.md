@@ -1,8 +1,5 @@
-# Saur Samadhan – Grievance Analytics Dashboard
-
-## Overview
-This project analyzes citizen grievance data and provides an interactive dashboard
-to monitor complaint status, severity, district-wise distribution, and resolution trends.
+# 🚀 Saur Samadhan – Grievance Analytics Dashboard
+A data-driven dashboard to analyze and visualize citizen grievance data for better decision-making.
 
 ## Features
 - Complaint status analysis
@@ -22,4 +19,7 @@ to monitor complaint status, severity, district-wise distribution, and resolutio
 (Add dashboard images here)
 
 ## Business Value
-Helps authorities identify high-priority complaints faster and improve response time.
+## 📊 Business Impact
+- Helps identify high-priority complaints quickly
+- Improves decision-making using data insights
+- Reduces manual reporting effort
